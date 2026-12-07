@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zatca-qr-lint"
+version = "0.1.0"
+description = "Check Saudi ZATCA (Fatoora) e-invoice QR codes for the mistakes that make them fail: byte lengths, Arabic encoding, VAT numbers, timestamps and amounts."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "Usman Ahmad"}]
+keywords = ["zatca", "fatoora", "e-invoicing", "saudi-arabia", "vat", "qr-code", "tlv", "arabic"]
+classifiers = ["Programming Language :: Python :: 3", "License :: OSI Approved :: MIT License", "Topic :: Office/Business :: Financial :: Accounting"]
+
+[project.urls]
+Homepage = "https://github.com/usmanbilytica/zatca-qr-lint"
+
+[project.scripts]
+zatca-qr = "zatca_qr_lint.cli:main"
+
+[tool.setuptools]
+packages = ["zatca_qr_lint"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

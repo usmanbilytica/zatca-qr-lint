@@ -86,9 +86,12 @@ ZATCA's *E-invoicing Detailed Technical Guideline* (section 6) defines the forma
 | `vat_rate` | warning | VAT is not 15% of the VAT-inclusive total. Flags totals entered **before** VAT; mixed or zero-rated invoices can also trigger it |
 | `too_long` | error | Payload over ZATCA's 700-character limit |
 | `phase2_incomplete`, `hash_format` | error / warning | Some of the Phase 2 tags 6 to 8 present but not all; tag 6 not a Base64 SHA-256 digest |
+| `signature_invalid`, `public_key_invalid`, `crypto_unavailable` | error | `--verify-signature`: tag 7 does not verify against tag 8 over tag 6, tag 8 is unreadable, or the optional crypto dependency is missing |
 | `tag_order`, `unknown_tag`, `timestamp_future`, `negative_amount` | warning | Things that are probably wrong |
 
-What it does **not** do: verify Phase 2 signatures against your certificate, validate the UBL XML, or talk to the FATOORA portal. Use ZATCA's Compliance and Enablement Toolbox (SDK) for those. This tool is for the fast, offline check of codes you already have, at the scale of a whole month of invoices.
+What it does **not** do (by default): verify Phase 2 signatures, validate the UBL XML, or talk to the FATOORA portal. Use ZATCA's Compliance and Enablement Toolbox (SDK) for full compliance checks.
+
+With the optional crypto extra (`pip install 'zatca-qr-lint[crypto]'`), `zatca-qr check --verify-signature ...` can verify a Phase 2 ECDSA signature (tag 7, secp256k1) against the public key (tag 8) over the invoice hash (tag 6) and report `signature_invalid` on failure. This is an offline cryptographic check only; it does not confirm certificate issuance/chain of trust with ZATCA.
 
 ## In Python
 
@@ -120,6 +123,7 @@ zatca-qr decode <payload>        # fields as JSON
 zatca-qr encode --seller "Bilytica" --vat-number 310122393500003 \
   --timestamp 2026-11-30T10:15:00Z --total 115.00 --vat 15.00
 cat payloads.txt | zatca-qr check --json   # one payload per line
+zatca-qr check --verify-signature <payload>  # optional Phase 2 crypto check (needs crypto extra)
 ```
 
 ## Why this exists

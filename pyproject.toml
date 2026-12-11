@@ -13,6 +13,9 @@ authors = [{name = "Usman Ahmad"}]
 keywords = ["zatca", "fatoora", "e-invoicing", "saudi-arabia", "vat", "qr-code", "tlv", "arabic"]
 classifiers = ["Programming Language :: Python :: 3", "License :: OSI Approved :: MIT License", "Topic :: Office/Business :: Financial :: Accounting"]
 
+[project.optional-dependencies]
+crypto = ["cryptography>=41"]
+
 [project.urls]
 Homepage = "https://github.com/usmanbilytica/zatca-qr-lint"
 

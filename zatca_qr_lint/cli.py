@@ -37,7 +37,7 @@ def _failed(rep, fail_on: str) -> bool:
 
 def cmd_check(args) -> int:
     payloads = args.payload or [line for line in sys.stdin.read().split() if line]
-    reports = [check(p) for p in payloads]
+    reports = [check(p, verify_signature=args.verify_signature) for p in payloads]
     if args.json:
         print(json.dumps([r.as_dict() for r in reports], ensure_ascii=False, indent=2))
     else:
@@ -71,7 +71,8 @@ def cmd_scan(args) -> int:
         id_col = args.id_column
         rows = []
         for n, row in enumerate(reader, start=2):
-            rows.append((row.get(id_col) if id_col else f"row {n}", check(row.get(column) or "")))
+            rows.append((row.get(id_col) if id_col else f"row {n}",
+                         check(row.get(column) or "", verify_signature=args.verify_signature)))
 
     failed = [(i, r) for i, r in rows if _failed(r, args.fail_on)]
     if args.json:
@@ -126,6 +127,8 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--json", action="store_true")
     c.add_argument("--info", action="store_true", help="also show informational notes")
     c.add_argument("--fail-on", choices=["error", "warning"], default="error")
+    c.add_argument("--verify-signature", action="store_true",
+                   help="verify Phase 2 tag 7 signature against tag 8 public key (needs crypto extra)")
     c.set_defaults(func=cmd_check)
 
     s = sub.add_parser("scan", help="check every QR payload in a CSV or TSV export")
@@ -135,6 +138,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--json", action="store_true")
     s.add_argument("--limit", type=int, default=20, help="failed invoices to list (default 20)")
     s.add_argument("--fail-on", choices=["error", "warning"], default="error")
+    s.add_argument("--verify-signature", action="store_true",
+                   help="verify Phase 2 tag 7 signature against tag 8 public key (needs crypto extra)")
     s.set_defaults(func=cmd_scan)
 
     d = sub.add_parser("decode", help="print the fields inside a payload as JSON")

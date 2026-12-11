@@ -11,6 +11,15 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from .tlv import TAG_NAMES, TEXT_TAGS, DecodeError, Record, b64decode, parse
 
+try:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+except Exception:  # optional dependency
+    InvalidSignature = None
+    hashes = serialization = ec = None
+
+
 MAX_PAYLOAD_CHARS = 700  # ZATCA: "up to 700 characters"
 REQUIRED_TAGS = (1, 2, 3, 4, 5)
 PHASE2_TAGS = (6, 7, 8)
@@ -180,8 +189,13 @@ def _check_timestamp(rec: Record, report: Report, now: datetime) -> None:
             WARNING, "timestamp_future", f"Timestamp {value} is in the future.", 3))
 
 
-def check(payload: str, now: datetime | None = None) -> Report:
-    """Run every check on one Base64 QR payload."""
+def check(payload: str, now: datetime | None = None, verify_signature: bool = False) -> Report:
+    """Run every check on one Base64 QR payload.
+
+    ``verify_signature`` (optional, requires ``cryptography``) verifies the
+    Phase 2 ECDSA signature (tag 7) against the public key (tag 8) over the
+    invoice hash (tag 6). Missing ``cryptography`` is reported as an error.
+    """
     now = now or datetime.now(timezone.utc)
     payload = (payload or "").strip()
     report = Report(payload=payload)
@@ -313,8 +327,9 @@ def check(payload: str, now: datetime | None = None) -> Report:
         missing = ", ".join(str(t) for t in PHASE2_TAGS if t not in seen)
         add(Finding(ERROR, "phase2_incomplete",
                     f"Phase 2 tags are partly present; missing tag(s) {missing}."))
-    if 6 in seen:
-        _check_hash(seen[6], report)
+    digest = _check_hash(seen[6], report) if 6 in seen else None
+    if verify_signature:
+        _check_signature(seen, digest, report)
     if not phase2 and 9 not in seen:
         add(Finding(INFO, "phase1_only",
                     "Only Phase 1 tags (1-5). Phase 2 invoices also carry tags 6-8, "
@@ -322,15 +337,198 @@ def check(payload: str, now: datetime | None = None) -> Report:
     return report
 
 
-def _check_hash(rec: Record, report: Report) -> None:
+def _hash_bytes(rec: Record) -> bytes | None:
+    """Return the 32-byte invoice hash from tag 6, accepting raw bytes or Base64 text."""
+    if len(rec.raw) == 32:
+        return rec.raw
     text = rec.text
-    digest = None
     if text is not None:
         try:
             digest = base64.b64decode(text.strip(), validate=True)
         except (binascii.Error, ValueError):
             digest = None
-    if digest is None or len(digest) != 32:
+        else:
+            if len(digest) == 32:
+                return digest
+    return None
+
+
+def _check_hash(rec: Record, report: Report) -> bytes | None:
+    digest = _hash_bytes(rec)
+    if digest is None:
         report.findings.append(Finding(
             WARNING, "hash_format",
             "Tag 6 should be the Base64 text of a 32-byte SHA-256 digest of the invoice XML.", 6))
+    return digest
+
+
+def _load_public_key(data: bytes, *, _depth: int = 0):
+    """Load a DER/PEM EC public key (secp256k1). Returns (key, None) or (None, Finding)."""
+    if ec is None or serialization is None:
+        return None, Finding(ERROR, "crypto_unavailable",
+                             "Signature verification needs the optional 'crypto' extra: "
+                             "pip install 'zatca-qr-lint[crypto]'.")
+    # Try DER SubjectPublicKeyInfo first (tag 8 is typically the X.509 SPKI / cert public key bytes).
+    try:
+        key = serialization.load_der_public_key(data)
+        return key, None
+    except Exception:
+        pass
+    # Raw SEC1 EC point (uncompressed 04||X||Y for secp256k1 = 65 bytes).
+    if len(data) == 65 and data[:1] == b"\x04":
+        try:
+            key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256K1(), data)
+            return key, None
+        except Exception:
+            pass
+    # Some payloads may carry PEM text.
+    if data.lstrip().startswith(b"-----BEGIN"):
+        try:
+            return serialization.load_pem_public_key(data), None
+        except Exception:
+            pass
+    # Try as an X.509 certificate (some implementations put cert bytes in tag 8).
+    try:
+        from cryptography import x509
+        cert = x509.load_der_x509_certificate(data)
+        return cert.public_key(), None
+    except Exception:
+        pass
+    try:
+        from cryptography import x509
+        cert = x509.load_pem_x509_certificate(data)
+        return cert.public_key(), None
+    except Exception:
+        pass
+    # Some payloads store base64 text of the key/cert as the TLV value.
+    if _depth == 0:
+        for candidate in (data.strip(),):
+            try:
+                decoded = base64.b64decode(candidate, validate=True)
+            except Exception:
+                continue
+            if decoded and decoded != data:
+                key, err = _load_public_key(decoded, _depth=1)
+                if key is not None:
+                    return key, None
+    return None, Finding(ERROR, "public_key_invalid",
+                         "Tag 8 is not a readable DER/PEM EC public key (or X.509 certificate).", 8)
+
+
+def _raw_ecdsa_to_der(signature: bytes) -> bytes | None:
+    """Convert raw r||s (64-byte) ECDSA signature to DER SEQUENCE."""
+    if len(signature) != 64:
+        return None
+    r = int.from_bytes(signature[:32], "big")
+    s = int.from_bytes(signature[32:], "big")
+
+    def enc_int(x: int) -> bytes:
+        b = x.to_bytes((x.bit_length() + 8) // 8, "big")
+        if b[0] & 0x80:
+            b = b"\x00" + b
+        return b"\x02" + bytes([len(b)]) + b
+
+    body = enc_int(r) + enc_int(s)
+    return b"\x30" + bytes([len(body)]) + body
+
+
+def _verify_ecdsa(public_key, signature: bytes, digest: bytes) -> bool:
+    """Verify tag 7 signature over tag 6 hash. Tries modes seen in ZATCA ecosystems.
+
+    ZATCA specs state tag 6 is the SHA-256 invoice hash and tag 7 is an ECDSA
+    signature (secp256k1). Implementations vary on whether the signature is over
+    the raw digest bytes (Prehashed/SHA256) or over the digest value as a message.
+    We accept a signature if any plausible mode verifies.
+    """
+    from cryptography.hazmat.primitives.asymmetric.utils import Prehashed
+
+    signatures = [signature]
+    der = _raw_ecdsa_to_der(signature)
+    if der and der != signature:
+        signatures.append(der)
+
+    candidates = []
+    # Most direct: ECDSA over the 32-byte digest, prehashed with SHA-256.
+    candidates.append((digest, ec.ECDSA(Prehashed(hashes.SHA256()))))
+    # Some libs sign the digest bytes as a message (SHA256 applied again).
+    candidates.append((digest, ec.ECDSA(hashes.SHA256())))
+    # Some libs sign the base64 text of the hash (as bytes).
+    b64 = base64.b64encode(digest)
+    candidates.append((b64, ec.ECDSA(hashes.SHA256())))
+    # And the base64 text without trailing newline.
+    candidates.append((b64.strip(), ec.ECDSA(hashes.SHA256())))
+
+    for sig in signatures:
+        for msg, algo in candidates:
+            try:
+                public_key.verify(sig, msg, algo)
+                return True
+            except InvalidSignature:
+                continue
+            except Exception:
+                # Wrong key type/curve/params or malformed signature for this attempt.
+                continue
+    return False
+
+
+def _check_signature(seen: dict[int, Record], digest: bytes | None, report: Report) -> None:
+    if 7 not in seen or 8 not in seen:
+        present = [t for t in (6, 7, 8) if t in seen]
+        missing = [t for t in (6, 7, 8) if t not in seen]
+        # If none of the phase-2 signature tags are present, this is a Phase 1 QR;
+        # verification was requested but there is nothing to verify.
+        if not present:
+            report.findings.append(Finding(
+                WARNING, "signature_not_present",
+                "Signature verification requested but tags 6-8 are not present (Phase 1 QR)."))
+        else:
+            report.findings.append(Finding(
+                ERROR, "signature_incomplete",
+                f"Cannot verify signature; missing tag(s) {', '.join(map(str, missing))}."))
+        return
+    if digest is None:
+        missing_or_bad = "missing" if 6 not in seen else "not a valid 32-byte SHA-256 hash"
+        report.findings.append(Finding(
+            ERROR, "signature_incomplete" if 6 not in seen else "signature_invalid",
+            f"Cannot verify signature because tag 6 is {missing_or_bad}.", 7))
+        return
+
+    key, err = _load_public_key(seen[8].raw)
+    if err is not None:
+        # crypto_unavailable is informational; key parse failure is an error.
+        report.findings.append(err)
+        return
+
+    # Ensure it's an EC key on secp256k1 when possible.
+    if ec is not None:
+        try:
+            curve = key.curve
+            if not isinstance(curve, ec.SECP256K1):
+                report.findings.append(Finding(
+                    WARNING, "public_key_curve",
+                    f"Tag 8 public key uses {curve.name}, expected secp256k1.", 8))
+        except Exception:
+            pass
+
+    signature = seen[7].raw
+    # Some encoders store tag 7 as base64 text; try decoding if raw doesn't verify.
+    candidates = [signature]
+    text = seen[7].text
+    if text is not None:
+        try:
+            decoded = base64.b64decode(text.strip(), validate=True)
+            if decoded and decoded != signature:
+                candidates.append(decoded)
+        except Exception:
+            pass
+
+    for sig in candidates:
+        if _verify_ecdsa(key, sig, digest):
+            report.findings.append(Finding(
+                INFO, "signature_verified",
+                "Tag 7 ECDSA signature verified against tag 8 public key over tag 6 hash.", 7))
+            return
+
+    report.findings.append(Finding(
+        ERROR, "signature_invalid",
+        "Tag 7 ECDSA signature does not verify against tag 8 public key over tag 6 hash.", 7))

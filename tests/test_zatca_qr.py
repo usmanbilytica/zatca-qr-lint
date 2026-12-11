@@ -208,3 +208,154 @@ def test_cli_encode(capsys):
     main(["encode", "--seller", "Bilytica", "--vat-number", "310122393500003",
           "--timestamp", "2026-11-30T10:15:00Z", "--total", "115.00", "--vat", "15.00"])
     assert capsys.readouterr().out.strip() == payload()
+
+
+# --- signature verification (Phase 2) -----------------------------------
+
+def _signed_payload(*, tamper_sig=False, tamper_hash=False, prehashed=True, sig_as_b64_text=False):
+    crypto = pytest.importorskip("cryptography")
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, utils
+
+    priv = ec.generate_private_key(ec.SECP256K1())
+    pub = priv.public_key()
+    pub_der = pub.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    digest = b"\x11" * 32
+    if prehashed:
+        sig = priv.sign(digest, ec.ECDSA(utils.Prehashed(hashes.SHA256())))
+    else:
+        sig = priv.sign(digest, ec.ECDSA(hashes.SHA256()))
+    if tamper_sig:
+        sig = sig[:-1] + bytes([sig[-1] ^ 0xFF])
+    hash_bytes = b"\x22" * 32 if tamper_hash else digest
+    sig_value = base64.b64encode(sig).decode() if sig_as_b64_text else sig
+    return encode({
+        "seller_name": "Bilytica",
+        "vat_number": "310122393500003",
+        "timestamp": "2026-11-30T10:15:00Z",
+        "invoice_total": "115.00",
+        "vat_total": "15.00",
+        "invoice_hash": base64.b64encode(hash_bytes).decode(),
+        "signature": sig_value,
+        "public_key": pub_der,
+    })
+
+
+def test_signature_verified_prehashed():
+    pytest.importorskip("cryptography")
+    rep = check(_signed_payload(prehashed=True), now=NOW, verify_signature=True)
+    assert rep.ok
+    assert "signature_verified" in {f.code for f in rep.findings}
+
+
+def test_signature_verified_non_prehashed_mode():
+    pytest.importorskip("cryptography")
+    rep = check(_signed_payload(prehashed=False), now=NOW, verify_signature=True)
+    assert rep.ok
+    assert "signature_verified" in {f.code for f in rep.findings}
+
+
+def test_signature_verified_when_signature_tag_is_base64_text():
+    pytest.importorskip("cryptography")
+    rep = check(_signed_payload(prehashed=True, sig_as_b64_text=True), now=NOW, verify_signature=True)
+    assert rep.ok
+    assert "signature_verified" in {f.code for f in rep.findings}
+
+
+def test_signature_invalid():
+    pytest.importorskip("cryptography")
+    rep = check(_signed_payload(tamper_sig=True), now=NOW, verify_signature=True)
+    assert not rep.ok
+    assert "signature_invalid" in {f.code for f in rep.findings}
+
+
+def test_signature_invalid_when_hash_mismatch():
+    pytest.importorskip("cryptography")
+    rep = check(_signed_payload(tamper_hash=True), now=NOW, verify_signature=True)
+    assert not rep.ok
+    assert "signature_invalid" in {f.code for f in rep.findings}
+
+
+def test_verify_signature_missing_crypto(monkeypatch):
+    import zatca_qr_lint.checks as checks_mod
+    monkeypatch.setattr(checks_mod, "ec", None)
+    monkeypatch.setattr(checks_mod, "serialization", None)
+    monkeypatch.setattr(checks_mod, "hashes", None)
+    monkeypatch.setattr(checks_mod, "InvalidSignature", None)
+    # use a payload that has tags 6-8 syntactically fine
+    p = _signed_payload()
+    rep = check(p, now=NOW, verify_signature=True)
+    by_code = {f.code: f for f in rep.findings}
+    assert "crypto_unavailable" in by_code
+    assert by_code["crypto_unavailable"].severity == "error"
+    assert "signature_invalid" not in by_code
+    assert not rep.ok
+
+
+def test_verify_signature_bad_public_key():
+    pytest.importorskip("cryptography")
+    digest = base64.b64encode(b"\x11" * 32).decode()
+    p = encode({1:"A",2:"310122393500003",3:"2026-11-30T10:15:00Z",4:"115.00",5:"15.00",
+                6:digest, 7:b"bad", 8:b"not-a-key"})
+    rep = check(p, now=NOW, verify_signature=True)
+    assert "public_key_invalid" in {f.code for f in rep.findings}
+    assert not rep.ok
+
+
+def test_cli_verify_signature_flag(capsys):
+    pytest.importorskip("cryptography")
+    p = _signed_payload()
+    assert main(["check", "--verify-signature", "--info", p]) == 0
+    out = capsys.readouterr().out
+    assert "signature_verified" in out
+
+
+def test_verify_signature_on_phase1_payload_warns():
+    # No tags 6-8: verification requested but nothing to verify.
+    rep = check(payload(), now=NOW, verify_signature=True)
+    codes = {f.code for f in rep.findings}
+    assert "signature_not_present" in codes
+    assert "signature_invalid" not in codes
+
+
+def test_signature_verified_with_raw_sec1_public_key():
+    pytest.importorskip("cryptography")
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, utils
+
+    priv = ec.generate_private_key(ec.SECP256K1())
+    pub = priv.public_key()
+    pub_raw = pub.public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+    digest = b"\x33" * 32
+    sig = priv.sign(digest, ec.ECDSA(utils.Prehashed(hashes.SHA256())))
+    p = encode({
+        "seller_name": "Bilytica", "vat_number": "310122393500003",
+        "timestamp": "2026-11-30T10:15:00Z", "invoice_total": "115.00", "vat_total": "15.00",
+        "invoice_hash": base64.b64encode(digest).decode(), "signature": sig, "public_key": pub_raw,
+    })
+    rep = check(p, now=NOW, verify_signature=True)
+    assert rep.ok
+    assert "signature_verified" in {f.code for f in rep.findings}
+
+
+def test_signature_verified_with_raw_r_s_signature():
+    pytest.importorskip("cryptography")
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, utils
+
+    priv = ec.generate_private_key(ec.SECP256K1())
+    pub = priv.public_key()
+    pub_der = pub.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    digest = b"\x44" * 32
+    der_sig = priv.sign(digest, ec.ECDSA(utils.Prehashed(hashes.SHA256())))
+    r, s = utils.decode_dss_signature(der_sig)
+    raw_sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    p = encode({
+        "seller_name": "Bilytica", "vat_number": "310122393500003",
+        "timestamp": "2026-11-30T10:15:00Z", "invoice_total": "115.00", "vat_total": "15.00",
+        "invoice_hash": base64.b64encode(digest).decode(), "signature": raw_sig, "public_key": pub_der,
+    })
+    rep = check(p, now=NOW, verify_signature=True)
+    assert rep.ok
+    assert "signature_verified" in {f.code for f in rep.findings}
+
